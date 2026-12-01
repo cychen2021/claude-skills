@@ -88,7 +88,7 @@ file. Nested archives up to three levels are opened too; their members show as
 |---|---|
 | tar, tar.gz/bz2/xz, zip and zip-based (`whl`, `jar`, `apk`, `docx`, ...), ar (`.deb`) | standard library |
 | zstd (`.zst`, `.tar.zst`) | Python 3.14 `compression.zstd`, else the `zstandard` module, else the `zstd` CLI, else `bsdtar` |
-| 7z, rar, cab, rpm, xar (`.pkg`), cpio, iso | `bsdtar` (converts to a tar stream on a pipe), else 7-Zip (`7zz`/`7z`/`7za`, `x -so` per member), else `unrar p` (rar only) |
+| 7z, rar, cab, rpm, xar (`.pkg`), cpio, iso | `bsdtar` (converts to a tar stream on a pipe), else `unrar p` (rar only), else 7-Zip (`7zz`/`7z`/`7za`, `x -so` per member). A tool is used only if it can list the archive and decode its first file; otherwise the next one is tried |
 
 The external tools only list archives or stream contents to a pipe, never unpack
 to disk; they run without a shell, with stdin closed, in an empty temp directory.
@@ -99,7 +99,9 @@ A nested archive that needs a tool is copied, still packed, to a private temp
 file that is deleted at exit.
 
 For encrypted samples (often `infected`), pass `--password <pw>` to any command.
-bsdtar is skipped then, because it cannot read encrypted 7z or rar. If no tool can
+bsdtar is skipped then, because it cannot read encrypted 7z or rar. For
+encrypted rar, unrar is the reliable choice: some 7-Zip builds list such archives
+but cannot decrypt them. If no tool can
 read a format, the scan stops with an error naming the tools to install.
 
 The report has: the target summary, findings by severity (ARCHIVE, AUTOLOAD,

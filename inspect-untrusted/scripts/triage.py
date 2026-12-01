@@ -4,9 +4,9 @@
 The target can be an archive, a directory, or a single file. The standard
 library reads tar (plain, gz, bz2, xz), zip and zip-based formats (whl, jar,
 apk, docx, ...). zstd uses Python 3.14, the `zstandard` module, or the `zstd`
-CLI. 7z, rar, cab, deb/ar, rpm, xar/pkg, cpio and iso use, in order, bsdtar
-(libarchive, converts to a tar stream on a pipe), 7-Zip (7zz/7z/7za, streams
-each member with `x -so`) or unrar (`p`). Archives are read in memory; nested
+CLI. ar (.deb) is parsed directly. 7z, rar, cab, rpm, xar/pkg, cpio and iso use,
+in order, bsdtar (libarchive, converts to a tar stream on a pipe), unrar (`p`,
+RAR only) or 7-Zip (7zz/7z/7za, streams each member with `x -so`). Archives are read in memory; nested
 archives are opened in memory too (a nested archive that needs an external tool
 is copied, still packed, to a private temp file). Nothing from the target is
 ever executed, imported, or written to disk (except by `extract`, which writes
@@ -603,8 +603,12 @@ class SevenZipSource(Source):
                     raise ReadFailed(f"7-Zip: {msg.strip()[:300]}")
                 return data
 
-            link = None
-            if kind == "symlink":  # 7-Zip stores the target as the data
+            link = r.get("Symbolic Link") or None
+            if r.get("Hard Link"):
+                kind, link = "hardlink", r["Hard Link"]
+            elif link:
+                kind = "symlink"
+            elif kind == "symlink":  # some formats store the target as the data
                 try:
                     link = reader(4096).decode("utf-8", "replace")
                 except ReadFailed:
@@ -661,12 +665,23 @@ class UnrarSource(Source):
                         _reader=reader if kind == "file" else None)
 
 
+def _probe(src: Source) -> None:
+    """List the archive and read the first non-empty file, so that a tool that
+    can list but not decode (missing codec, wrong password) is skipped."""
+    for e in src.entries():
+        if e.kind == "file" and e.size:
+            if not e.read(64):
+                raise ReadFailed(f"{src.format}: read returned nothing for {e.name}")
+            return
+
+
 EXTERNAL_FORMATS = ("7z", "rar", "cab", "rpm", "xar", "cpio", "iso")
 
 
 def _open_external(fileobj, label: str, prefix: str, fmt: str) -> Source:
     """Try bsdtar (converts the archive to a tar stream on a pipe, so names,
-    links and modes are kept exactly), then 7-Zip, then unrar."""
+    links and modes are kept exactly), then unrar (RAR only), then 7-Zip. A tool
+    is used only if it can both list and read (see _probe)."""
     path = _as_path(fileobj)
     errors = []
     bsdtar = _tool("bsdtar")
@@ -678,24 +693,21 @@ def _open_external(fileobj, label: str, prefix: str, fmt: str) -> Source:
         if rc == 0:  # converted with warnings: entries may be missing
             partial = TarSource(spool, prefix, f"{fmt} via bsdtar")
             partial.warning = f"bsdtar warned, entries may be missing: {msg.strip()[:300]}"
+    candidates = []
     sevenzip = _tool("7zz", "7z", "7za")
+    unrar = _tool("unrar") if fmt == "rar" else None
+    if unrar:  # the reference implementation goes first for RAR
+        candidates.append(UnrarSource(unrar, path, prefix))
     if sevenzip:
-        src = SevenZipSource(sevenzip, path, prefix, fmt)
+        candidates.append(SevenZipSource(sevenzip, path, prefix, fmt))
+    for src in candidates:
         try:
-            next(iter(src.entries()), None)
+            _probe(src)
             return src
         except ReadFailed as e:
             errors.append(str(e))
     if bsdtar and PASSWORD is None and "partial" in locals():
         return partial
-    unrar = _tool("unrar")
-    if unrar and fmt == "rar":
-        src = UnrarSource(unrar, path, prefix)
-        try:
-            next(iter(src.entries()), None)
-            return src
-        except ReadFailed as e:
-            errors.append(str(e))
     if not errors:
         errors.append("no tool found: install bsdtar (libarchive), 7-Zip (7zz/7z) "
                       "or unrar")
