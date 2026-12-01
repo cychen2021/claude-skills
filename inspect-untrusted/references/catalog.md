@@ -45,7 +45,7 @@ tool claims to be.
 | `duplicate-entry` | Listing shows the first copy, extraction keeps the last: the reviewer reads a decoy | Malicious if the copies differ (`show` prints the last; extract keeps both as `.dupN`) |
 | `weird-name` | RTLO (`\u{202e}`) spoofs extensions (`invoice\u{202e}fdp.exe` shows as `invoiceexe.pdf`); newlines or ANSI in names attack terminals and log parsers | Malicious |
 | `compression-bomb`, `huge-member` | Exhaust disk or memory of the analyst | Suspicious |
-| `encrypted-member` | Hides content from scanners; common for real malware samples (`infected`) | Ask the user for the password; read in memory only |
+| `encrypted-member` | Hides content from scanners; common for real malware samples (`infected`) | Ask the user for the password and pass `--password`; content is still only read to a pipe |
 
 ## AUTOLOAD: files that tools load or run on their own
 
@@ -68,6 +68,7 @@ The core of attacks on developers and AI agents: nothing needs to be "run".
 | `.envrc` | direnv runs it on `cd` once allowed | Everything |
 | `.bashrc`, `.profile`, ... | Sourced if the tree is used as a home dir or copied there by an installer | Everything |
 | `setup.py`, `pyproject.toml` (custom build backend), `conftest.py`, `sitecustomize.py`, `*.pth` | `pip install`, build, pytest collection, every interpreter start | Network or process calls, `import` lines in `.pth` |
+| `preinst`, `postinst`, `prerm`, `postrm` (deb `control.tar`), `preinstall`/`postinstall` (macOS `.pkg` Scripts), RPM scriptlets | Run as root on package install | Everything; a pentest tool shipped as a package rarely needs more than copying files |
 | `package.json` | `preinstall`, `install`, `postinstall`, `prepare` scripts on `npm install` | The script and the file it runs |
 | `Makefile`, `build.rs`, `build.gradle`, `CMakeLists.txt`, `*.csproj` | Run on build; `build.rs` runs on `cargo check` too, MSBuild targets on IDE load | Network or file access beyond building |
 | `.github/workflows/`, `.gitlab-ci.yml` | Run if the user pushes the tree to a CI-enabled remote | `pull_request_target`, secrets sent out |

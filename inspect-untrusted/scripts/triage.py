@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Static triage of untrusted code without unpacking or running it.
 
-The target can be an archive (tar, tar.gz/bz2/xz, zip and zip-based formats
-such as whl, jar, apk, docx), a directory, or a single file. Archives are read
-in memory; nested archives are opened in memory too. Nothing from the target is
+The target can be an archive, a directory, or a single file. The standard
+library reads tar (plain, gz, bz2, xz), zip and zip-based formats (whl, jar,
+apk, docx, ...). zstd uses Python 3.14, the `zstandard` module, or the `zstd`
+CLI. 7z, rar, cab, deb/ar, rpm, xar/pkg, cpio and iso use, in order, bsdtar
+(libarchive, converts to a tar stream on a pipe), 7-Zip (7zz/7z/7za, streams
+each member with `x -so`) or unrar (`p`). Archives are read in memory; nested
+archives are opened in memory too (a nested archive that needs an external tool
+is copied, still packed, to a private temp file). Nothing from the target is
 ever executed, imported, or written to disk (except by `extract`, which writes
 a defanged copy).
 
@@ -31,12 +36,14 @@ Commands:
             .vscode/, .git/, .envrc, ...) get a `.defanged` suffix.
 
 Run with `python3 -I` from a directory outside the target. Standard library
-only.
+only; the external tools above are optional. `--password` (any command) opens
+encrypted zip/7z/rar members.
 """
 
 from __future__ import annotations
 
 import argparse
+import atexit
 import bisect
 import bz2
 import fnmatch
@@ -48,15 +55,20 @@ import lzma
 import os
 import posixpath
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import tarfile
+import tempfile
 import unicodedata
 import zipfile
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Iterator
 
+PASSWORD: str | None = None  # --password, for encrypted samples ("infected")
+CONVERT_MAX_BYTES = 8 * 1024 ** 3  # largest stream converted by an external tool
 DEFAULT_MAX_BYTES = 4 * 1024 * 1024  # bytes of each member read for content rules
 NESTED_MAX_BYTES = 256 * 1024 * 1024  # largest nested archive opened in memory
 NESTED_MAX_DEPTH = 3
@@ -154,6 +166,16 @@ def _magic(head: bytes) -> str | None:
         return "7z"
     if head[:4] == b"Rar!":
         return "rar"
+    if head[:4] == b"MSCF":
+        return "cab"
+    if head[:8] == b"!<arch>\n":
+        return "ar"  # .deb, static libraries
+    if head[:4] == b"\xed\xab\xee\xdb":
+        return "rpm"
+    if head[:4] == b"xar!":
+        return "xar"  # macOS .pkg
+    if head[:6] in (b"070701", b"070702", b"070707") or head[:2] in (b"\xc7\x71", b"\x71\xc7"):
+        return "cpio"
     if len(head) >= 262 and head[257:262] == b"ustar":
         return "tar"
     return None
@@ -163,6 +185,7 @@ class Source:
     """A container whose entries can be iterated once per call to entries()."""
 
     format = "?"
+    warning: str | None = None
 
     def entries(self) -> Iterator[Entry]:
         raise NotImplementedError
@@ -260,6 +283,59 @@ class ZipSource(Source):
         self.zf.close()
 
 
+class ArSource(Source):
+    """Unix ar archives (.deb packages, static libraries), parsed directly."""
+
+    format = "ar"
+
+    def __init__(self, fileobj, prefix: str):
+        self.f = fileobj
+        self.prefix = prefix
+
+    def entries(self) -> Iterator[Entry]:
+        f = self.f
+        f.seek(8)
+        longnames = b""
+        while True:
+            hdr = f.read(60)
+            if len(hdr) < 60 or hdr[58:60] != b"`\n":
+                return
+            raw = hdr[:16].rstrip(b" ")
+            try:
+                size = int(hdr[48:58].strip() or 0)
+                mode = int(hdr[40:48].strip() or b"0", 8)
+                mtime = int(hdr[16:28].strip() or 0)
+            except ValueError:
+                return
+            start = f.tell()
+            skip = 0
+            if raw == b"//":  # GNU long-name table
+                longnames = f.read(size)
+                f.seek(start + size + (size & 1))
+                continue
+            if raw.startswith(b"#1/"):  # BSD: name stored before the data
+                n = int(raw[3:] or 0)
+                raw = f.read(n).rstrip(b"\0")
+                skip = n
+            elif raw.startswith(b"/") and raw[1:].isdigit() and longnames:
+                off = int(raw[1:])
+                raw = longnames[off:longnames.find(b"/\n", off)]
+            elif raw.endswith(b"/") and raw not in (b"/", b"//"):
+                raw = raw[:-1]
+            name = raw.decode("utf-8", "replace")
+            dsize = size - skip
+            dstart = start + skip
+
+            def reader(limit: int, dstart=dstart, dsize=dsize) -> bytes:
+                f.seek(dstart)
+                return f.read(min(limit, dsize))
+
+            if raw not in (b"/", b"/SYM64/", b"__.SYMDEF", b"__.SYMDEF SORTED"):
+                yield Entry(path=self.prefix + name, name=name, kind="file", size=dsize,
+                            mode=stat.S_IMODE(mode), mtime=mtime, _reader=reader)
+            f.seek(start + size + (size & 1))
+
+
 class DirSource(Source):
     format = "directory"
 
@@ -332,6 +408,299 @@ class BlobSource(Source):
                     size=self.size, _reader=self.data_reader)
 
 
+
+# ---------------------------------------------------------------------------
+# External tools for formats the standard library cannot read (7z, rar, zstd,
+# cab, deb/ar, rpm, xar, cpio, iso). They only list or stream archive contents
+# to a pipe; nothing is unpacked to disk. Each runs without a shell, with stdin
+# closed and an empty temp dir as its working directory.
+
+
+def _tool(*names: str) -> str | None:
+    for n in names:
+        p = shutil.which(n)
+        if p:
+            return p
+    return None
+
+
+_TMP: str | None = None
+
+
+def _tmpdir() -> str:
+    global _TMP
+    if _TMP is None:
+        _TMP = tempfile.mkdtemp(prefix="triage-")
+        atexit.register(shutil.rmtree, _TMP, True)
+    return _TMP
+
+
+def _as_path(fileobj) -> str:
+    """A path for an external tool: the file itself, or a 0600 temp copy of an
+    in-memory (nested) archive. The copy is the packed archive, not its contents."""
+    name = getattr(fileobj, "name", None)
+    if isinstance(name, str) and os.path.isfile(name):
+        return os.path.abspath(name)  # tools run with a temp dir as cwd
+    fd, path = tempfile.mkstemp(dir=_tmpdir(), suffix=".bin")
+    fileobj.seek(0)
+    with os.fdopen(fd, "wb") as out:
+        shutil.copyfileobj(fileobj, out)
+    return path
+
+
+def _run_capture(cmd: list[str], limit: int, stdin=None) -> tuple[bytes | None, int, str]:
+    """Run cmd and return (stdout up to limit, returncode, stderr). stdout is
+    None when it went to a spool file (see _run_spool)."""
+    with tempfile.TemporaryFile(dir=_tmpdir()) as err:
+        proc = subprocess.Popen(cmd, stdin=stdin if stdin is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=err, cwd=_tmpdir())
+        chunks, n = [], 0
+        while n < limit:
+            c = proc.stdout.read(min(1 << 20, limit - n))
+            if not c:
+                break
+            chunks.append(c)
+            n += len(c)
+        if n >= limit:
+            proc.kill()
+        proc.stdout.close()
+        rc = proc.wait()
+        err.seek(0)
+        return b"".join(chunks), rc, err.read(4000).decode("utf-8", "replace")
+
+
+def _run_spool(cmd: list[str], stdin=None):
+    """Run cmd and collect stdout in a spooled temp file (memory up to 256 MiB)."""
+    spool = tempfile.SpooledTemporaryFile(max_size=NESTED_MAX_BYTES, dir=_tmpdir())
+    with tempfile.TemporaryFile(dir=_tmpdir()) as err:
+        proc = subprocess.Popen(cmd, stdin=stdin if stdin is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=err, cwd=_tmpdir())
+        n = 0
+        for c in iter(lambda: proc.stdout.read(1 << 20), b""):
+            n += len(c)
+            if n > CONVERT_MAX_BYTES:
+                proc.kill()
+                break
+            spool.write(c)
+        proc.stdout.close()
+        rc = proc.wait()
+        err.seek(0)
+        msg = err.read(4000).decode("utf-8", "replace")
+    if n > CONVERT_MAX_BYTES:
+        rc, msg = rc or 1, f"output over {CONVERT_MAX_BYTES} bytes; stopped"
+    spool.seek(0)
+    return spool, rc, msg
+
+
+def _zstd_decompress(fileobj):
+    """Decompress a zstd stream into a spooled file: stdlib (3.14+), the
+    zstandard module, or the zstd CLI, whichever exists."""
+    fileobj.seek(0)
+    try:
+        from compression import zstd as _z  # Python 3.14+
+        spool = tempfile.SpooledTemporaryFile(max_size=NESTED_MAX_BYTES, dir=_tmpdir())
+        with _z.ZstdFile(fileobj) as f:
+            _copy_capped(f, spool)
+        return spool, "stdlib"
+    except ImportError:
+        pass
+    try:
+        import zstandard as _zs  # type: ignore
+        spool = tempfile.SpooledTemporaryFile(max_size=NESTED_MAX_BYTES, dir=_tmpdir())
+        with _zs.ZstdDecompressor().stream_reader(fileobj) as f:
+            _copy_capped(f, spool)
+        return spool, "zstandard"
+    except ImportError:
+        pass
+    zstd = _tool("zstd", "unzstd")
+    if zstd:
+        spool, rc, msg = _run_spool([zstd, "-dcq", "--", _as_path(fileobj)])
+        if rc == 0:
+            return spool, "zstd CLI"
+        raise ReadFailed(f"zstd: {msg.strip()}")
+    bsdtar = _tool("bsdtar")
+    if bsdtar:  # libarchive's "raw" format decompresses a single stream
+        spool, rc, msg = _run_spool([bsdtar, "-xOf", _as_path(fileobj)])
+        if rc == 0:
+            return spool, "bsdtar"
+    raise ReadFailed("zstd: need Python 3.14, the zstandard module, the zstd CLI or bsdtar")
+
+
+def _copy_capped(src, dst) -> None:
+    n = 0
+    for c in iter(lambda: src.read(1 << 20), b""):
+        n += len(c)
+        if n > CONVERT_MAX_BYTES:
+            raise ReadFailed(f"decompressed size over {CONVERT_MAX_BYTES} bytes")
+        dst.write(c)
+    dst.seek(0)
+
+
+_MODE_RE = re.compile(r"(?<![\w-])([-dlcbps])([r-][w-][xsS-][r-][w-][xsS-][r-][w-][xtT-])(?![\w-])")
+
+
+def _parse_mode(text: str) -> tuple[str | None, int | None]:
+    """Kind and mode from an `ls -l` style string such as `-rwsr-xr-x`."""
+    m = _MODE_RE.search(text or "")
+    if not m:
+        return None, None
+    t, perms = m.group(1), m.group(2)
+    kind = {"-": "file", "d": "dir", "l": "symlink", "c": "device", "b": "device",
+            "p": "fifo", "s": "other"}[t]
+    mode = 0
+    bits = [stat.S_IRUSR, stat.S_IWUSR, stat.S_IXUSR, stat.S_IRGRP, stat.S_IWGRP,
+            stat.S_IXGRP, stat.S_IROTH, stat.S_IWOTH, stat.S_IXOTH]
+    for i, ch in enumerate(perms):
+        if ch not in "-ST":
+            mode |= bits[i]
+    if perms[2] in "sS":
+        mode |= stat.S_ISUID
+    if perms[5] in "sS":
+        mode |= stat.S_ISGID
+    if perms[8] in "tT":
+        mode |= stat.S_ISVTX
+    return kind, mode
+
+
+class SevenZipSource(Source):
+    """7z, rar, cab, iso, ... through the 7-Zip CLI (7zz / 7z / 7za)."""
+
+    def __init__(self, tool: str, path: str, prefix: str, fmt: str):
+        self.tool, self.path, self.prefix = tool, path, prefix
+        self.format = f"{fmt} via 7-Zip"
+
+    def _pw(self) -> list[str]:
+        return [f"-p{PASSWORD}"] if PASSWORD is not None else []
+
+    def entries(self) -> Iterator[Entry]:
+        out, rc, msg = _run_capture(
+            [self.tool, "l", "-slt", "-ba", "-sccUTF-8", *self._pw(), "--", self.path],
+            64 * 1024 ** 2)
+        if rc != 0:
+            raise ReadFailed(f"7-Zip list failed (encrypted? use --password): {msg.strip()}")
+        recs, cur = [], None
+        for line in out.decode("utf-8", "replace").splitlines():
+            if line.startswith("Path = "):
+                cur = {"Path": line[7:]}
+                recs.append(cur)
+            elif cur is not None and " = " in line:
+                k, _, v = line.partition(" = ")
+                cur[k.strip()] = v
+        for r in recs:
+            name = r["Path"]
+            attrs = r.get("Attributes", "") + " " + re.sub(r"^0(?=[r-])", "-", r.get("Mode", ""))
+            kind, mode = _parse_mode(attrs)
+            if kind is None:
+                kind = "dir" if r.get("Folder") == "+" or attrs.startswith("D") else "file"
+            size = int(r["Size"]) if r.get("Size", "").isdigit() else 0
+            csize = int(r["Packed Size"]) if r.get("Packed Size", "").isdigit() else None
+
+            def reader(limit: int, name=name) -> bytes:
+                data, rc, msg = _run_capture(
+                    [self.tool, "x", "-so", "-spd", "-bd", "-y", *self._pw(), "--",
+                     self.path, name], limit)
+                if rc != 0 and len(data) < limit:
+                    raise ReadFailed(f"7-Zip: {msg.strip()[:300]}")
+                return data
+
+            link = None
+            if kind == "symlink":  # 7-Zip stores the target as the data
+                try:
+                    link = reader(4096).decode("utf-8", "replace")
+                except ReadFailed:
+                    link = "?"
+            yield Entry(path=self.prefix + name + ("/" if kind == "dir" else ""), name=name,
+                        kind=kind, size=size, csize=csize, mode=mode, link=link,
+                        encrypted=r.get("Encrypted") == "+",
+                        _reader=reader if kind == "file" else None)
+
+
+class UnrarSource(Source):
+    """RAR through unrar, when neither bsdtar nor 7-Zip can read it."""
+
+    def __init__(self, tool: str, path: str, prefix: str):
+        self.tool, self.path, self.prefix = tool, path, prefix
+        self.format = "rar via unrar"
+
+    def _pw(self) -> list[str]:
+        return [f"-p{PASSWORD}"] if PASSWORD is not None else ["-p-"]
+
+    def entries(self) -> Iterator[Entry]:
+        out, rc, msg = _run_capture([self.tool, "lt", "-scf", *self._pw(), "--", self.path],
+                                    64 * 1024 ** 2)
+        if rc != 0:
+            raise ReadFailed(f"unrar list failed (encrypted? use --password): {msg.strip()}")
+        recs, cur = [], None
+        for line in out.decode("utf-8", "replace").splitlines():
+            k, sep, v = line.strip().partition(": ")
+            if not sep:
+                continue
+            if k == "Name":
+                cur = {"Name": v}
+                recs.append(cur)
+            elif cur is not None:
+                cur[k] = v
+        for r in recs:
+            name = r["Name"]
+            typ = r.get("Type", "File").lower()
+            kind = ("dir" if "directory" in typ else "symlink" if "link" in typ
+                    else "file")
+            _, mode = _parse_mode(r.get("Attributes", ""))
+            size = int(r["Size"]) if r.get("Size", "").isdigit() else 0
+
+            def reader(limit: int, name=name) -> bytes:
+                data, rc, msg = _run_capture(
+                    [self.tool, "p", "-inul", "-idq", *self._pw(), "--", self.path, name], limit)
+                if rc != 0 and len(data) < limit:
+                    raise ReadFailed(f"unrar: exit {rc} {msg.strip()[:300]}")
+                return data
+
+            yield Entry(path=self.prefix + name + ("/" if kind == "dir" else ""), name=name,
+                        kind=kind, size=size, mode=mode, link=r.get("Target"),
+                        encrypted="encrypted" in r.get("Flags", "").lower(),
+                        _reader=reader if kind == "file" else None)
+
+
+EXTERNAL_FORMATS = ("7z", "rar", "cab", "rpm", "xar", "cpio", "iso")
+
+
+def _open_external(fileobj, label: str, prefix: str, fmt: str) -> Source:
+    """Try bsdtar (converts the archive to a tar stream on a pipe, so names,
+    links and modes are kept exactly), then 7-Zip, then unrar."""
+    path = _as_path(fileobj)
+    errors = []
+    bsdtar = _tool("bsdtar")
+    if bsdtar and PASSWORD is None:
+        spool, rc, msg = _run_spool([bsdtar, "-cf", "-", "--format", "pax", "-P", "@" + path])
+        if rc == 0 and not msg.strip():
+            return TarSource(spool, prefix, f"{fmt} via bsdtar")
+        errors.append(f"bsdtar: {msg.strip()[:300]}")
+        if rc == 0:  # converted with warnings: entries may be missing
+            partial = TarSource(spool, prefix, f"{fmt} via bsdtar")
+            partial.warning = f"bsdtar warned, entries may be missing: {msg.strip()[:300]}"
+    sevenzip = _tool("7zz", "7z", "7za")
+    if sevenzip:
+        src = SevenZipSource(sevenzip, path, prefix, fmt)
+        try:
+            next(iter(src.entries()), None)
+            return src
+        except ReadFailed as e:
+            errors.append(str(e))
+    if bsdtar and PASSWORD is None and "partial" in locals():
+        return partial
+    unrar = _tool("unrar")
+    if unrar and fmt == "rar":
+        src = UnrarSource(unrar, path, prefix)
+        try:
+            next(iter(src.entries()), None)
+            return src
+        except ReadFailed as e:
+            errors.append(str(e))
+    if not errors:
+        errors.append("no tool found: install bsdtar (libarchive), 7-Zip (7zz/7z) "
+                      "or unrar")
+    raise ReadFailed(f"cannot read {fmt} archive {label}: " + "; ".join(errors))
+
 _DECOMP = {
     "gzip": lambda f: gzip.GzipFile(fileobj=f, mode="rb"),
     "bzip2": lambda f: bz2.BZ2File(f, mode="rb"),
@@ -345,9 +714,25 @@ def open_source(fileobj, label: str, prefix: str = "") -> Source:
     head = fileobj.read(512)
     fileobj.seek(0)
     magic = _magic(head)
+    if magic == "zstd":
+        spool, how = _zstd_decompress(fileobj)
+        inner_label = re.sub(r"\.(zst|zstd)$", "", label, flags=re.I)
+        inner_label = re.sub(r"\.tzst$", ".tar", inner_label, flags=re.I)
+        src = open_source(spool, inner_label, prefix)
+        src.format = f"zstd+{src.format}" if not isinstance(src, BlobSource) else "zstd"
+        return src
+    if magic == "ar":
+        return ArSource(fileobj, prefix)
+    if magic in EXTERNAL_FORMATS:
+        return _open_external(fileobj, label, prefix, magic)
+    if magic is None and re.search(r"\.iso$", label, re.I):
+        return _open_external(fileobj, label, prefix, "iso")
     if magic == "zip" or (magic is None and zipfile.is_zipfile(fileobj)):
         fileobj.seek(0)
-        return ZipSource(fileobj, prefix)
+        zs = ZipSource(fileobj, prefix)
+        if PASSWORD is not None:
+            zs.zf.setpassword(PASSWORD.encode())
+        return zs
     fileobj.seek(0)
     if magic in ("tar", "gzip", "bzip2", "xz") or magic is None:
         try:
@@ -395,7 +780,8 @@ def open_target(path: str) -> tuple[Source, str | None]:
 
 ARCHIVE_EXT = re.compile(
     r"\.(tar|tgz|tbz2?|txz|tar\.(gz|bz2|xz)|zip|whl|egg|jar|war|ear|apk|aar|xpi|crx|"
-    r"nupkg|vsix|docx|docm|xlsx|xlsm|pptx|pptm|odt|ods|epub|ipa|gem)$",
+    r"nupkg|vsix|docx|docm|xlsx|xlsm|pptx|pptm|odt|ods|epub|ipa|gem|7z|rar|zst|tzst|"
+    r"tar\.zst|cab|deb|rpm|xar|pkg|cpio|iso)$",
     re.I,
 )
 
@@ -403,7 +789,7 @@ ARCHIVE_EXT = re.compile(
 def looks_archive(name: str, head: bytes) -> bool:
     if ARCHIVE_EXT.search(name):
         return True
-    return _magic(head) in ("zip", "tar", "gzip", "bzip2", "xz")
+    return _magic(head) in ("zip", "tar", "gzip", "bzip2", "xz", "zstd", "ar") + EXTERNAL_FORMATS
 
 
 def walk(source: Source, depth: int = 0, nested: bool = True,
@@ -430,14 +816,15 @@ def walk(source: Source, depth: int = 0, nested: bool = True,
             else:
                 try:
                     inner = open_source(io.BytesIO(data), e.name, e.path + "!")
-                    if not isinstance(inner, BlobSource):
+                    if not isinstance(inner, BlobSource) or inner.format != "file":
                         if nested_log is not None:
                             nested_log.append((e.path, inner.format))
                         yield e, data[:read_limit], None
                         yield from walk(inner, depth + 1, nested, nested_log, read_limit)
                         continue
-                except Exception:
-                    pass
+                except Exception as err:
+                    if nested_log is not None:
+                        nested_log.append((e.path, f"NOT OPENED: {err}"))
         yield e, data[:read_limit], None
 
 
@@ -522,6 +909,10 @@ AUTOLOAD_RULES = [
     R("AUTOLOAD", "python-pth", "high", r"\.pth$",
       "Python .pth file: `import` lines run at every interpreter start once in "
       "site-packages (if binary, it is a torch pickle instead: see BINARY)"),
+    R("AUTOLOAD", "package-maintainer-script", "high",
+      r"(^|/)(preinst|postinst|prerm|postrm|config|triggers|preinstall|postinstall|"
+      r"preupgrade|postupgrade)$",
+      "package maintainer script (deb control.tar, macOS pkg Scripts): runs as root on install"),
     R("AUTOLOAD", "npm-package", "medium", r"(^|/)package\.json$",
       "npm package: preinstall/install/postinstall/prepare scripts run on install"),
     R("AUTOLOAD", "package-manager-config", "medium",
@@ -877,6 +1268,7 @@ class Report:
     target: str
     format: str
     sha256: str | None
+    warning: str | None = None
     counts: Counter = field(default_factory=Counter)
     total_size: int = 0
     total_csize: int = 0
@@ -1059,7 +1451,7 @@ def check_content(rep: Report, e: Entry, data: bytes, full: bool) -> None:
 
 def scan(target: str, max_bytes: int, full: bool) -> Report:
     src, digest = open_target(target)
-    rep = Report(target=target, format=src.format, sha256=digest)
+    rep = Report(target=target, format=src.format, sha256=digest, warning=src.warning)
     seen: dict = {}
     sizes = []
     for e, data, err in walk(src, nested_log=rep.nested, read_limit=max_bytes):
@@ -1113,6 +1505,8 @@ def print_report(rep: Report, full: bool) -> None:
     w("== Target ==\n")
     w(f"path:    {esc(rep.target)}\n")
     w(f"format:  {rep.format}\n")
+    if rep.warning:
+        w(f"WARNING: {esc(rep.warning, 400)}\n")
     if rep.sha256:
         w(f"sha256:  {rep.sha256}\n")
         w(f"size:    {_fmt_size(os.path.getsize(rep.target))}\n")
@@ -1195,6 +1589,7 @@ def print_report(rep: Report, full: bool) -> None:
 def report_json(rep: Report) -> str:
     d = {
         "target": rep.target, "format": rep.format, "sha256": rep.sha256,
+        "warning": rep.warning,
         "counts": dict(rep.counts), "total_size": rep.total_size,
         "findings": [asdict(f) for f in rep.findings],
         "nested": rep.nested, "extensions": dict(rep.ext),
@@ -1225,6 +1620,8 @@ def cmd_list(a) -> int:
     src, digest = open_target(a.target)
     if digest:
         print(f"# sha256 {digest}  format {src.format}")
+    if src.warning:
+        print(f"# WARNING: {esc(src.warning, 400)}")
     it = walk(src, nested=a.nested, read_limit=0) if a.nested else (
         (e, None, None) for e in src.entries())
     for e, _, _ in it:
@@ -1456,7 +1853,12 @@ def cmd_extract(a) -> int:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--password", help="password for encrypted zip/7z/rar members "
+                        "(malware samples often use 'infected')")
     sub = p.add_subparsers(dest="cmd", required=True)
+    _add = sub.add_parser
+    sub.add_parser = lambda *a, **k: _add(*a, parents=[common], **k)
 
     s = sub.add_parser("scan", help="full static triage report")
     s.add_argument("target")
@@ -1500,6 +1902,8 @@ def main(argv=None) -> int:
     s.set_defaults(fn=cmd_extract)
 
     a = p.parse_args(argv)
+    global PASSWORD
+    PASSWORD = a.password
     try:
         return a.fn(a)
     except BrokenPipeError:

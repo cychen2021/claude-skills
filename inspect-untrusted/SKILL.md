@@ -1,6 +1,6 @@
 ---
 name: inspect-untrusted
-description: Statically inspect untrusted code (a tarball, zip, wheel, jar or other archive, a directory, or a single file of unknown origin, such as malware samples, leaked or pirated tools, or attacker frameworks) without running it and without unpacking it first. Reads archives in memory with a stdlib-only scanner that flags path tricks, files that editors and coding agents load or run on their own (CLAUDE.md, .claude/ hooks, .vscode tasks, .mcp.json, git hooks, install scripts), binaries, prompt injection, hidden Unicode, download-and-run, obfuscation, credential theft, persistence and exfiltration endpoints, then guides reading suspicious members in place, an optional defanged extraction, and a written report. Use when the user asks to analyze, audit, triage or review code they do not trust, or gives an archive or sample from an unknown source.
+description: Statically inspect untrusted code (a tarball, zip, 7z, rar, zstd, deb or other archive, a directory, or a single file of unknown origin, such as malware samples, leaked or pirated tools, or attacker frameworks) without running it and without unpacking it first. Reads archives in memory with a stdlib-only scanner that flags path tricks, files that editors and coding agents load or run on their own (CLAUDE.md, .claude/ hooks, .vscode tasks, .mcp.json, git hooks, install scripts), binaries, prompt injection, hidden Unicode, download-and-run, obfuscation, credential theft, persistence and exfiltration endpoints, then guides reading suspicious members in place, an optional defanged extraction, and a written report. Use when the user asks to analyze, audit, triage or review code they do not trust, or gives an archive or sample from an unknown source.
 ---
 
 # Inspect Untrusted Code
@@ -80,20 +80,33 @@ python3 -I <skill>/scripts/triage.py scan <target> --full       # no truncation
 python3 -I <skill>/scripts/triage.py scan <target> --json > <outside>/scan.json
 ```
 
-The target can be an archive (`tar`, `tar.gz`/`bz2`/`xz`, `zip` and zip-based
-formats such as `whl`, `jar`, `apk`, `docx`), a directory, or a single (optionally
-gzip/bzip2/xz) file. Nested archives up to three levels are opened in memory; their
-members show as `outer.tar!inner.zip!path`.
+The target can be an archive, a directory, or a single (optionally compressed)
+file. Nested archives up to three levels are opened too; their members show as
+`outer.tar!inner.zip!path`.
+
+| Format | Read by |
+|---|---|
+| tar, tar.gz/bz2/xz, zip and zip-based (`whl`, `jar`, `apk`, `docx`, ...), ar (`.deb`) | standard library |
+| zstd (`.zst`, `.tar.zst`) | Python 3.14 `compression.zstd`, else the `zstandard` module, else the `zstd` CLI, else `bsdtar` |
+| 7z, rar, cab, rpm, xar (`.pkg`), cpio, iso | `bsdtar` (converts to a tar stream on a pipe), else 7-Zip (`7zz`/`7z`/`7za`, `x -so` per member), else `unrar p` (rar only) |
+
+The external tools only list archives or stream contents to a pipe, never unpack
+to disk; they run without a shell, with stdin closed, in an empty temp directory.
+They still parse the untrusted file, and 7-Zip, unrar and libarchive have all had
+memory-safety bugs: keep them updated, and run the scan in a VM or container if
+the sample may target them. The `format:` line says which tool read the target.
+A nested archive that needs a tool is copied, still packed, to a private temp
+file that is deleted at exit.
+
+For encrypted samples (often `infected`), pass `--password <pw>` to any command.
+bsdtar is skipped then, because it cannot read encrypted 7z or rar. If no tool can
+read a format, the scan stops with an error naming the tools to install.
 
 The report has: the target summary, findings by severity (ARCHIVE, AUTOLOAD,
 AUTOLOAD_CONTENT, BINARY, PROMPT_INJECTION, HIDDEN_TEXT, EXEC, OBFUSCATION,
 CREDENTIALS, PERSISTENCE, NETWORK, ANTI_ANALYSIS), binary hashes, defanged IOCs, and
 an inventory (extensions, largest files, dot-files, nested archives, files the
 content rules did not read in full).
-
-7z, rar and zstd archives are detected but not read (no stdlib support). Tell the
-user, and ask whether to convert the archive in a sandbox or to list it with
-`bsdtar -tvf` / `7z l` (listing only, never `x`).
 
 ### 2. Get the lay of the land
 
@@ -191,7 +204,10 @@ The scanner matches patterns. Also look for:
   `git+` or tarball URLs in requirements, pinned versions that do not exist
   upstream;
 - binaries: note type, architecture, hashes, and strings worth a look
-  (`triage.py show --hex`); full reverse engineering is a separate task.
+  (`triage.py show --hex`); full reverse engineering is a separate task;
+- RPM scriptlets: they live in the package header, not in the payload the scanner
+  reads. If `rpm` is installed, `rpm -qp --scripts --triggers <file>` prints them
+  without running them.
 
 ### 7. Report
 
