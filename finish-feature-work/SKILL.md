@@ -83,7 +83,7 @@ Request Codex's review unless the user said not to. Do not request GitHub Copilo
 gh pr comment <pr> --body "@codex review"
 ```
 
-Request it once per PR. Never request it again after pushing fixes, or the review and fix cycle never ends. A second review is the user's decision. Never write `@codex` in a reply to its comments: a mention is a new instruction to Codex.
+Request it once per PR. Never request it again after pushing fixes, or the review and fix cycle never ends. A second review is the user's decision. When the user asks for one, request it the same way and wait for it with step 7, with a new `since`. Never write `@codex` in a reply to its comments: a mention is a new instruction to Codex.
 
 Codex answers as `chatgpt-codex-connector[bot]`. Within seconds it adds a 👀 reaction and posts a placeholder comment. The placeholder is not the review. The review is one of:
 
@@ -95,6 +95,8 @@ If no 👀 or placeholder appears within a few minutes, the Codex app is probabl
 ## 7. Wait in the background
 
 Start this right after the request, with the Bash tool's `run_in_background: true`, tell the user in one line that you are waiting, and stop. Do not poll in the foreground.
+
+Use this loop, not `gh event listen` (which `gh pr create` suggests). Its review events miss the result without findings, which is a plain comment, so the wait goes on after Codex has answered.
 
 ```bash
 since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
