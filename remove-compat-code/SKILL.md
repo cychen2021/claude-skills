@@ -15,7 +15,8 @@ Read `CLAUDE.md`, the README and the docs for a rule about versions and compatib
 
 - If they say that the project promises no compatibility, or the user says so, go on.
 - If they promise compatibility (a stable `1.x` with semantic versioning, a published file format, a public API with users outside the project), stop. Tell the user which promise you found, and ask what to do.
-- If they say nothing, ask the user before you go on, and offer to add the rule to `CLAUDE.md`.
+- If they say nothing, ask the user whether the project promises compatibility before you go on. The user's answer in the conversation is enough.
+- You can mention that the rule could be added to `CLAUDE.md`. Say that this is optional, and do not add it unless the user asks.
 
 ## 2. Know the scope
 
