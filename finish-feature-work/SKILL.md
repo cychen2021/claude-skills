@@ -98,7 +98,8 @@ When it ends, check that the review is on the PR and not only in what Codex says
 
 - **Findings**: go on to step 8 without asking.
 - **No findings**: say so and go to step 9.
-- **No review on the PR** (not logged in, no credits left, an error): tell the user why and go on without it. Do not say it came back empty.
+- **Codex's usage limit is reached** (locally or in the cloud): tell the user in one line, and have Claude Code review in its place. Start a new agent with the Agent tool and `model: haiku`, the cheapest one, and give it the same prompt, with "Local Claude review (<model>)" as the start of the text. All else is the same as with Codex.
+- **No review on the PR** for another reason (not logged in, an error): tell the user why and go on without it. Do not say it came back empty.
 
 Review once per PR. Never do it again after pushing fixes, or the review and fix cycle never ends. A second review is the user's decision, and is done the same way. Never write `@codex` in a reply to a comment: a mention is an instruction to the cloud Codex.
 
@@ -115,7 +116,7 @@ Codex answers as `chatgpt-codex-connector[bot]`. Within seconds it adds a 👀 r
 - a PR review (`state` `COMMENTED`) whose body starts with `<!-- codex-review-receipt:v1 -->`, with inline comments, or
 - a plain PR comment with that marker saying "Didn't find any major issues".
 
-If no 👀 or placeholder appears within a few minutes, the Codex app is probably not installed on the repo. If it answers that the usage limit is reached, stop waiting. Tell the user in both cases.
+If no 👀 or placeholder appears within a few minutes, the Codex app is probably not installed on the repo. Tell the user. If it answers that the usage limit is reached, stop waiting and have Claude Code review (step 6).
 
 Start this right after the request, with the Bash tool's `run_in_background: true`, tell the user in one line that you are waiting, and stop. Do not poll in the foreground.
 
@@ -155,7 +156,7 @@ For each comment:
 
 1. Check the claim against the code before acting. Automated reviews make confident false claims. If it is wrong, change nothing and say why.
 2. If it is real, fix it and run the checks again. Add a test only if the bug deserves one by `../trim-tests/test-value.md` (the `trim-tests` skill), and then first try to add a case to an existing test.
-3. Commit (mention "From Codex review on #<pr>" in the body) and push.
+3. Commit (mention "From Codex review on #<pr>" in the body, or "From Claude review") and push.
 4. Reply on the thread (what changed, or why it does not apply), then resolve the thread. Resolve only threads you acted on:
 
 ```bash
