@@ -1,6 +1,6 @@
 ---
 name: finish-feature-work
-description: Finish feature work (an added, changed or removed feature) started with start-feature-work. Runs the project's checks and tests, checks that nothing still uses removed or renamed items, updates the docs, splits the work into commits, pushes, marks the draft PR ready, requests one Codex review, waits for it in the background and handles its comments. Use when the feature work is done, or when the user says "finish the feature", "wrap up", "make the PR ready" or similar.
+description: Finish feature work (an added, changed or removed feature) started with start-feature-work. Runs the project's checks and tests, checks that nothing still uses removed or renamed items, updates the docs, splits the work into commits, pushes, marks the draft PR ready, runs one Codex review that is posted on the PR and handles its comments. Use when the feature work is done, or when the user says "finish the feature", "wrap up", "make the PR ready" or similar.
 ---
 
 # Finish Feature Work
@@ -49,7 +49,7 @@ git push
 gh pr view --json number,url,isDraft
 ```
 
-If a draft PR exists, rewrite its title and body for the finished work, then mark it ready (before the review request, because Codex can skip drafts):
+If a draft PR exists, rewrite its title and body for the finished work, then mark it ready (before the review, because the cloud Codex can skip drafts):
 
 ```bash
 gh pr edit <pr> --title "<title under 70 chars>" --body "<body>"
@@ -75,24 +75,47 @@ If there is no PR, create one (not a draft). Body:
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 ```
 
-## 6. Request one Codex review
+## 6. Run one Codex review
 
-Request Codex's review unless the user said not to. Do not request GitHub Copilot's review (its credits are kept for other work). Do not run a local `codex review` in its place.
+Have Codex review the PR unless the user said not to. Do not request GitHub Copilot's review (its credits are kept for other work).
+
+Run Codex locally, with OpenAI's cheapest model at the time. It posts its comments on the PR itself, so that the user can read them in the browser. Only if `codex` is not installed, use the cloud review of step 7.
+
+The cheapest model is the one with the lowest prices on <https://learn.chatgpt.com/docs/pricing> that `codex debug models` also lists. Look it up each time, because the models change.
+
+Push everything, tell the user which model reviews, and run this with the Bash tool's `run_in_background: true`:
+
+```bash
+codex exec --ephemeral -m <model> -s workspace-write -c sandbox_workspace_write.network_access=true \
+  "Review PR #<pr> of this repo: git diff origin/<base>...HEAD. Report only real bugs that it adds.
+Post them with gh as one PR review (event COMMENT) on commit $(git rev-parse HEAD), each as an inline
+comment on its line of the diff, starting with its priority (P1 to P3). Start the text of the review with
+'Local Codex review (<model>)'. Post it also when you find nothing, and say so there.
+Do not change files, commit or push, and do not mention anyone with @."
+```
+
+When it ends, check that the review is on the PR and not only in what Codex says (step 8 has the command).
+
+- **Findings**: go on to step 8 without asking.
+- **No findings**: say so and go to step 9.
+- **No review on the PR** (not logged in, no credits left, an error): tell the user why and go on without it. Do not say it came back empty.
+
+Review once per PR. Never do it again after pushing fixes, or the review and fix cycle never ends. A second review is the user's decision, and is done the same way. Never write `@codex` in a reply to a comment: a mention is an instruction to the cloud Codex.
+
+## 7. Without a local codex: the cloud review
+
+Tell the user in one line that `codex` is not installed here and that the review runs in the cloud. Say it again in the hand-over. Then request it:
 
 ```bash
 gh pr comment <pr> --body "@codex review"
 ```
-
-Request it once per PR. Never request it again after pushing fixes, or the review and fix cycle never ends. A second review is the user's decision. When the user asks for one, request it the same way and wait for it with step 7, with a new `since`. Never write `@codex` in a reply to its comments: a mention is a new instruction to Codex.
 
 Codex answers as `chatgpt-codex-connector[bot]`. Within seconds it adds a 👀 reaction and posts a placeholder comment. The placeholder is not the review. The review is one of:
 
 - a PR review (`state` `COMMENTED`) whose body starts with `<!-- codex-review-receipt:v1 -->`, with inline comments, or
 - a plain PR comment with that marker saying "Didn't find any major issues".
 
-If no 👀 or placeholder appears within a few minutes, the Codex app is probably not installed on the repo. Tell the user.
-
-## 7. Wait in the background
+If no 👀 or placeholder appears within a few minutes, the Codex app is probably not installed on the repo. If it answers that the usage limit is reached, stop waiting. Tell the user in both cases.
 
 Start this right after the request, with the Bash tool's `run_in_background: true`, tell the user in one line that you are waiting, and stop. Do not poll in the foreground.
 
