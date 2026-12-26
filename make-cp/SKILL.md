@@ -151,6 +151,8 @@ If `x_review_comments.md` does not exist in the worktree, create it with an empt
 
 Do not commit it. It is the user's file.
 
+[`review_comments.example.md`](review_comments.example.md) shows such a file after the user has filled it in. It is for reference only: do not copy its comments into the outline.
+
 ## 7. Commit, push and report
 
 ```bash
